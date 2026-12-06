@@ -1,483 +1,766 @@
-import os
-import re
-import time
-from datetime import datetime
-
-import pandas as pd
-import streamlit as st
-from PIL import Image
-
-st.set_page_config(page_title="Sunshine Islands Bus App", layout="wide")
-
-
-def get_route_name(code: str) -> str:
-    code = str(code).strip()
-    if not code:
-        return code
-
-    last_char = code[-1]
-    if last_char == "M" and len(code) >= 2 and code[-2] in ["A", "E", "W", "N", "S"]:
-        return code[:-2] + code[-1]
-
-    if last_char.isdigit() and len(code) >= 2:
-        if code[-2].isdigit():
-            return code
-        if code[-2] in ["A", "E", "W", "N", "S"]:
-            return code[:-2]
-
-    if last_char in ["A", "E", "W", "N", "S"] and len(code) >= 2:
-        return code[:-1]
-
-    return code
-
-
-def is_route_eligible_for_bbi(current_route: str, rule_route_str: str) -> bool:
-    curr = str(current_route).strip().upper()
-    rules = [r.strip().upper() for r in str(rule_route_str).split(",")]
-    for rule in rules:
-        if not rule:
-            continue
-        if curr == rule or curr.startswith(rule):
-            return True
-    return False
-
-
-def is_circular_route(route_code: str) -> bool:
-    letters_only = "".join(c for c in str(route_code) if c.isalpha())
-    return (letters_only[-1] if letters_only else "") == "A"
-
-
-def is_route_deleted(condition_val) -> bool:
-    if condition_val is None or pd.isna(condition_val):
-        return False
-    s = str(condition_val).strip().lower()
-    return "deleted" in s or "已取消" in s
-
-
-def get_destination_and_classification(route_code: str, route_df: pd.DataFrame, lang: str):
-    route_df_sorted = route_df.sort_values("stop_order")
-    is_circ = is_circular_route(route_code)
-
-    if is_circ and not route_df_sorted.empty:
-        first_row = route_df_sorted.iloc[0]
-        if lang == "ZH":
-            disp = first_row.get("Display_info_chi", None)
-            dest = (
-                disp
-                if pd.notna(disp) and str(disp).strip() not in ["", "-"]
-                else (
-                    first_row.get("stop_chinese_name")
-                    if pd.notna(first_row.get("stop_chinese_name"))
-                    else first_row.get("stop_english_name")
-                )
-            )
-        else:
-            disp = first_row.get("Display_info_eng", None)
-            dest = (
-                disp
-                if pd.notna(disp) and str(disp).strip() not in ["", "-"]
-                else first_row.get("stop_english_name")
-            )
-    else:
-        name_col = "stop_chinese_name" if lang == "ZH" else "stop_english_name"
-        dest = (
-            route_df_sorted.iloc[-1][name_col]
-            if not route_df_sorted.empty and pd.notna(route_df_sorted.iloc[-1][name_col])
-            else "-"
-        )
-
-    labels = []
-    if not str(route_code)[-1].isalpha():
-        labels.append("特別班次" if lang == "ZH" else "Special Departure")
-    if str(route_code).startswith("N"):
-        labels.append("通宵路線" if lang == "ZH" else "Overnight Route")
-
-    letters_only = "".join(c for c in str(route_code) if c.isalpha())
-    last_letter = letters_only[-1] if letters_only else ""
-    dir_map = {
-        "A": ("循環線", "Circular Route"),
-        "E": ("東行", "Eastbound"),
-        "W": ("西行", "Westbound"),
-        "N": ("北行", "Northbound"),
-        "S": ("南行", "Southbound"),
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Sunshine Islands Bus App</title>
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+  <style>
+    :root {
+      --red: #d1121d;
+      --bg: #f4f4f6;
+      --card: #ffffff;
+      --text: #222222;
+      --border: #dddddd;
     }
-    if last_letter in dir_map:
-        labels.append(dir_map[last_letter][0] if lang == "ZH" else dir_map[last_letter][1])
+    * { box-sizing: border-box; font-family: Helvetica, Arial, sans-serif; }
+    body { margin: 0; background: #222222; display: flex; justify-content: center; padding: 16px; }
+    .app { width: 100%; max-width: 460px; background: var(--bg); border-radius: 8px; overflow: hidden; box-shadow: 0 8px 24px rgba(0,0,0,0.35); }
+    header { background: var(--red); color: #fff; padding: 12px 14px; display: flex; justify-content: space-between; align-items: center; font-weight: bold; }
+    .nav-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding: 10px; }
+    .nav-btn { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 8px; font-weight: bold; cursor: pointer; color: var(--text); }
+    .nav-btn.active { border-color: var(--red); color: var(--red); }
+    .page { display: none; padding: 0 10px 14px; }
+    .page.active { display: block; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 10px; margin-bottom: 8px; }
+    .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; position: relative; }
+    input, select, button { padding: 7px 9px; border: 1px solid #bbb; border-radius: 5px; font-size: 13px; }
+    input[type="text"] { flex: 1; }
+    .primary-btn { background: var(--red); color: #fff; border: none; font-weight: bold; cursor: pointer; }
+    .badge { display: inline-block; font-size: 11px; padding: 2px 6px; border-radius: 4px; background: #eef2f5; color: #333; margin-left: 6px; }
+    .status-note { font-size: 11px; color: #555; margin-bottom: 6px; }
+    .dropdown-list { border: 1px solid var(--red); background: #fff; border-radius: 5px; max-height: 150px; overflow-y: auto; margin-top: -4px; margin-bottom: 8px; }
+    .dropdown-item { padding: 6px 10px; cursor: pointer; font-size: 13px; }
+    .dropdown-item:hover { background: #ffeaea; }
+    .stop-line { font-size: 13px; padding: 4px 0; border-bottom: 1px solid #f0f0f0; display: flex; justify-content: space-between; }
+    .map-img { max-width: 100%; height: auto; border-radius: 4px; }
 
-    cond_val = (
-        route_df_sorted.iloc[0].get("route_condition", None)
-        if "route_condition" in route_df_sorted.columns
-        else None
-    )
-    if cond_val and pd.notna(cond_val) and str(cond_val).strip() not in ["-", "nan", ""]:
-        for item in re.split(r"[,/+\n]", str(cond_val).strip()):
-            clean = item.strip()
-            if clean.lower() not in ["normal", "night", "regular", "none"]:
-                labels.append(clean)
+    /* Checkbox Dropdown Menu */
+    .chk-dd { position: relative; display: inline-block; }
+    .chk-dd-btn { background: #fff; border: 1px solid #bbb; border-radius: 5px; padding: 6px 10px; font-size: 13px; font-weight: bold; cursor: pointer; color: var(--text); }
+    .chk-dd-menu {
+      display: none;
+      position: absolute;
+      top: 100%;
+      left: 0;
+      margin-top: 3px;
+      z-index: 30;
+      background: #fff;
+      border: 1px solid var(--red);
+      border-radius: 6px;
+      min-width: 185px;
+      max-height: 220px;
+      overflow-y: auto;
+      box-shadow: 0 6px 16px rgba(0,0,0,0.2);
+      padding: 6px 8px;
+    }
+    .chk-dd-menu.open { display: block; }
+    .chk-dd-option { display: flex; align-items: center; gap: 6px; padding: 4px 2px; font-size: 13px; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <span id="clock">00:00:00</span>
+      <span id="appTitle">Sunshine Islands Bus App</span>
+      <button id="langBtn" onclick="toggleLang()" style="padding:3px 8px;font-weight:bold;cursor:pointer;">ZH</button>
+    </header>
 
-    if not labels:
-        labels.append("常規路線" if lang == "ZH" else "Regular Route")
+    <div class="nav-grid">
+      <button class="nav-btn active" id="tabRoutesBtn" onclick="showPage('routes')">🚌 Routes</button>
+      <button class="nav-btn" id="tabNaviBtn" onclick="showPage('navi')">🧭 Navi</button>
+      <button class="nav-btn" id="tabMapBtn" onclick="showPage('map')">🗺️ Map</button>
+    </div>
 
-    return str(dest), " | ".join(labels)
+    <!-- ROUTES PAGE -->
+    <div id="page-routes" class="page active">
+      <div class="card">
+        <div class="status-note" id="excelStatus">Loading Data Excel.xlsx...</div>
+        <div class="row">
+          <input type="text" id="routeSearch" placeholder="Search route or stop..." oninput="renderRoutes()" />
+        </div>
+        <div class="row">
+          <div class="chk-dd" id="condDdRoutes">
+            <button type="button" class="chk-dd-btn" id="condBtnRoutes" onclick="toggleCondMenu('routes', event)">Condition ▾</button>
+            <div class="chk-dd-menu" id="condMenuRoutes"></div>
+          </div>
+          <label><input type="checkbox" id="chkDeletedRoutes" onchange="renderRoutes()" /> <span id="lblDeleted1">Show Deleted Routes</span></label>
+        </div>
+      </div>
+      <div id="routesList"></div>
+    </div>
 
+    <!-- NAVI PAGE -->
+    <div id="page-navi" class="page">
+      <div class="card">
+        <div class="row"><label id="lblOrigin">Origin Stop</label></div>
+        <div class="row"><select id="naviOrigin" style="width:100%;"></select></div>
 
-@st.cache_data
-def load_workbook_data(excel_file):
-    xls = pd.ExcelFile(excel_file)
-    return {
-        "stops": pd.read_excel(xls, "Route_stops") if "Route_stops" in xls.sheet_names else None,
-        "timetable": pd.read_excel(xls, "Timetable") if "Timetable" in xls.sheet_names else None,
-        "two_way": (
-            pd.read_excel(xls, "two_way_selectional_fare")
-            if "two_way_selectional_fare" in xls.sheet_names
-            else None
-        ),
-        "z7": (
-            pd.read_excel(xls, "Z7_interchange_discount")
-            if "Z7_interchange_discount" in xls.sheet_names
-            else None
-        ),
-        "northern": (
-            pd.read_excel(xls, "Northern_Interchange_discount")
-            if "Northern_Interchange_discount" in xls.sheet_names
-            else None
-        ),
+        <div class="row"><label id="lblDest">Destination Stop (type first syllable)</label></div>
+        <div class="row">
+          <input type="text" id="naviDestInput" placeholder="Type syllable e.g. Cen / Tri / 中..." oninput="onDestInput()" onfocus="onDestFocus()" />
+        </div>
+        <div id="destDropdown" class="dropdown-list" style="display:none;"></div>
+
+        <div class="row">
+          <label id="lblDep">Dep (HH:MM):</label>
+          <input type="text" id="naviDep" value="08:00" style="max-width:85px;" />
+          <label><input type="checkbox" id="chkDeletedNavi" onchange="runNavi()" /> <span id="lblDeleted2">Show Deleted Routes</span></label>
+        </div>
+
+        <div class="row">
+          <div class="chk-dd" id="condDdNavi">
+            <button type="button" class="chk-dd-btn" id="condBtnNavi" onclick="toggleCondMenu('navi', event)">Condition ▾</button>
+            <div class="chk-dd-menu" id="condMenuNavi"></div>
+          </div>
+          <button class="primary-btn" onclick="runNavi()">🔍 Find Routes</button>
+          <select id="naviSort" onchange="runNavi()">
+            <option value="time">⚡ Fastest</option>
+            <option value="fare">💰 Cheapest</option>
+          </select>
+        </div>
+      </div>
+      <div id="naviResults"></div>
+    </div>
+
+    <!-- MAP PAGE -->
+    <div id="page-map" class="page">
+      <div class="card">
+        <div class="row">
+          <label>Zoom: <input type="range" id="mapZoom" min="30" max="150" value="100" oninput="updateMapZoom()" /></label>
+        </div>
+        <img id="mapImg" class="map-img" src="map.jpg" onerror="this.src='map.png'" alt="Sunshine Islands Map" />
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let lang = "EN";
+    const conditionOptions = ["Marathon", "Strong Wind", "Typhoon"];
+    let selectedConditions = new Set();
+
+    let stopsData = [
+      { route_code: "148E", stop_order: 1, stop_english_name: "Triple Tower", stop_chinese_name: "三塔", boarding_fare: 12.1, offset: 0, condition: "Normal" },
+      { route_code: "148E", stop_order: 2, stop_english_name: "Central Bridge", stop_chinese_name: "中環橋", boarding_fare: 12.1, offset: 8, condition: "Normal" },
+      { route_code: "148E", stop_order: 3, stop_english_name: "Northern Interchange", stop_chinese_name: "北環轉車站", boarding_fare: 12.1, offset: 14, condition: "Normal" },
+      { route_code: "148E", stop_order: 1, stop_english_name: "Triple Tower", stop_chinese_name: "三塔", boarding_fare: 12.1, offset: 0, condition: "Strong Wind" },
+      { route_code: "148E", stop_order: 2, stop_english_name: "Central Bridge", stop_chinese_name: "中環橋", boarding_fare: 12.1, offset: 8, condition: "Strong Wind" },
+      { route_code: "S148E", stop_order: 1, stop_english_name: "Central Bridge", stop_chinese_name: "中環橋", boarding_fare: 10.0, offset: 0, condition: "Strong Wind" },
+      { route_code: "S148E", stop_order: 2, stop_english_name: "Northern Interchange", stop_chinese_name: "北環轉車站", boarding_fare: 10.0, offset: 9, condition: "Strong Wind" },
+      { route_code: "N961", stop_order: 1, stop_english_name: "Northern Interchange", stop_chinese_name: "北環轉車站", boarding_fare: 14.0, offset: 0, condition: "" },
+      { route_code: "N961", stop_order: 2, stop_english_name: "Rainbow", stop_chinese_name: "彩虹", boarding_fare: 14.0, offset: 11, condition: "" },
+      { route_code: "261X", stop_order: 1, stop_english_name: "Triple Tower", stop_chinese_name: "三塔", boarding_fare: 8.0, offset: 0, condition: "Deleted" },
+      { route_code: "261X", stop_order: 2, stop_english_name: "Rainbow", stop_chinese_name: "彩虹", boarding_fare: 8.0, offset: 15, condition: "Deleted" }
+    ];
+
+    let timetableData = [
+      { route_code: "370W, Y370", departure_time: "06:10:00", interval: "13" },
+      { route_code: "370W, Y370", departure_time: "15:00:00", interval: "10+12" },
+      { route_code: "370W, Y370", departure_time: "22:20, 22:21", interval: "12, 13" },
+      { route_code: "42AS", departure_time: "07:00:00", interval: "6, 10" },
+      { route_code: "73SS", departure_time: "14:30:00", interval: "5+7" }
+    ];
+
+    let interchangeRules = [
+      { zone: "z7", from: "148", to: "180", fee: 4.0 },
+      { zone: "northern", from: "148", to: "270", fee: 3.5 }
+    ];
+
+    let conditionRules = {
+      "Marathon": [
+        { routes: "370AE", act: "Change", changedTo: ["370AEM"] },
+        { routes: "370, 370B", act: "Change", changedTo: ["Y370"] },
+        { routes: "25S", act: "Change", changedTo: ["25YS"] },
+        { routes: "140", act: "Change", changedTo: ["240A"] },
+        { routes: "141P", act: "Cancel", changedTo: [] },
+        { routes: "142", act: "Change", changedTo: ["242A"] },
+        { routes: "148", act: "Change", changedTo: ["248A"] },
+        { routes: "171", act: "Change", changedTo: ["471"] },
+        { routes: "246X", act: "Cancel", changedTo: [] },
+        { routes: "473", act: "Change", changedTo: ["473A"] },
+        { routes: "N146", act: "Change", changedTo: ["N246A"] },
+        { routes: "N171W", act: "Change", changedTo: ["N171WM"] },
+        { routes: "N171E", act: "Change", changedTo: ["N171EM"] },
+        { routes: "Other routes", act: "Normal", changedTo: [] }
+      ],
+      "Strong Wind": [
+        { routes: "25", act: "Change", changedTo: ["25Y"] },
+        { routes: "25R", act: "Change", changedTo: ["25R", "S25R"] },
+        { routes: "141P", act: "Change", changedTo: ["141P", "S141P"] },
+        { routes: "148", act: "Change", changedTo: ["148", "S148"] },
+        { routes: "360", act: "Change", changedTo: ["360"] },
+        { routes: "370B", act: "Change", changedTo: ["Y370"] },
+        { routes: "370A", act: "Cancel", changedTo: [] },
+        { routes: "370", act: "Change", changedTo: ["370"] },
+        { routes: "Other routes", act: "Normal", changedTo: [] }
+      ],
+      "Typhoon": [
+        { routes: "21", act: "Change", changedTo: ["Y21"] },
+        { routes: "42", act: "Change", changedTo: ["Y42"] },
+        { routes: "74A", act: "Change", changedTo: ["Y74"] },
+        { routes: "370", act: "Change", changedTo: ["Y370"] },
+        { routes: "Other routes", act: "Cancel", changedTo: [] }
+      ]
+    };
+
+    function splitTokens(val) {
+      return String(val || "")
+        .split(/[,/]/)
+        .map(s => s.trim().toUpperCase())
+        .filter(Boolean);
     }
 
+    function routeMatchesToken(routeCode, token) {
+      const rc = String(routeCode || "").trim().toUpperCase();
+      const tk = String(token || "").trim().toUpperCase();
+      if (!rc || !tk) return false;
+      if (rc === tk) return true;
+      if (rc.startsWith(tk) && (rc.length === tk.length || !/\d/.test(rc[tk.length]))) {
+        return true;
+      }
+      return false;
+    }
 
-def parse_hhmm_to_minutes(hhmm_str: str) -> int:
-    try:
-        parts = str(hhmm_str).strip().split(":")
-        if len(parts) >= 2:
-            h, m = int(parts[0]), int(parts[1])
-            if 0 <= h <= 29 and 0 <= m <= 59:
-                return h * 60 + m
-    except ValueError:
-        pass
-    now = datetime.now()
-    return now.hour * 60 + now.minute
+    function parseSheetRuleRows(rows) {
+      return (rows || []).map(r => ({
+        routes: String(r.Routes ?? r.routes ?? "").trim(),
+        act: String(r.Act ?? r.act ?? "").trim(),
+        changedTo: splitTokens(r["Changed to"] ?? r.Changed_to ?? r.changedTo ?? "")
+      })).filter(x => x.routes);
+    }
 
+    async function autoLoadExcelOnOpen() {
+      const statusEl = document.getElementById("excelStatus");
+      if (typeof XLSX === "undefined") {
+        statusEl.textContent = "Using built-in dataset (XLSX library unavailable).";
+        return;
+      }
+      const candidates = ["./Data Excel.xlsx", "Data Excel.xlsx", "./Data Excel_3.xlsx", "Data Excel_3.xlsx"];
+      for (const file of candidates) {
+        try {
+          const resp = await fetch(encodeURI(file) + "?t=" + Date.now());
+          if (!resp.ok) continue;
+          const buf = await resp.arrayBuffer();
+          const wb = XLSX.read(buf, { type: "array" });
 
-def format_minutes_to_hhmm(total_mins: float) -> str:
-    m_int = int(round(total_mins)) % (24 * 60)
-    return f"{m_int // 60:02d}:{m_int % 60:02d}"
+          if (wb.Sheets["Route_stops"]) {
+            const rawStops = XLSX.utils.sheet_to_json(wb.Sheets["Route_stops"], { defval: "" });
+            if (rawStops.length) {
+              stopsData = rawStops.map(r => ({
+                route_code: String(r.route_code ?? "").trim(),
+                stop_order: Number(r.stop_order ?? 0),
+                stop_english_name: String(r.stop_english_name ?? "").trim(),
+                stop_chinese_name: String(r.stop_chinese_name ?? "").trim(),
+                boarding_fare: Number(r.boarding_fare ?? 0) || 0,
+                offset: Number(r.travel_time_from_terminus ?? 0) || 0,
+                condition: String(r.route_condition ?? "Normal").trim()
+              })).filter(s => s.route_code);
+            }
+          }
 
+          if (wb.Sheets["Timetable"]) {
+            const rawTt = XLSX.utils.sheet_to_json(wb.Sheets["Timetable"], { defval: "" });
+            if (rawTt.length) {
+              timetableData = rawTt.map(r => ({
+                route_code: String(r.route_code ?? "").trim(),
+                departure_time: String(r.departure_time ?? "").trim(),
+                interval: String(r.interval ?? "").trim()
+              })).filter(t => t.route_code);
+            }
+          }
 
-def get_stop_offset_minutes(df_route: pd.DataFrame, row: pd.Series) -> float:
-    for col in df_route.columns:
-        if str(col).strip().lower().replace(" ", "_") == "travel_time_from_terminus":
-            val = row.get(col)
-            if pd.notna(val):
-                try:
-                    return float(val)
-                except ValueError:
-                    pass
-    try:
-        return float(max(0, int(row["stop_order"]) - 1) * 2)
-    except Exception:
-        return 0.0
+          const newRules = [];
+          if (wb.Sheets["Z7_interchange_discount"]) {
+            for (const r of XLSX.utils.sheet_to_json(wb.Sheets["Z7_interchange_discount"], { defval: "" })) {
+              newRules.push({ zone: "z7", from: String(r.From_route ?? ""), to: String(r.To_route ?? ""), fee: Number(r.Fee ?? 0) });
+            }
+          }
+          if (wb.Sheets["Northern_Interchange_discount"]) {
+            for (const r of XLSX.utils.sheet_to_json(wb.Sheets["Northern_Interchange_discount"], { defval: "" })) {
+              newRules.push({ zone: "northern", from: String(r.From_route ?? ""), to: String(r.To_route ?? ""), fee: Number(r.Fee ?? 0) });
+            }
+          }
+          if (newRules.length) interchangeRules = newRules;
 
+          for (const condName of conditionOptions) {
+            if (wb.Sheets[condName]) {
+              const parsed = parseSheetRuleRows(XLSX.utils.sheet_to_json(wb.Sheets[condName], { defval: "" }));
+              if (parsed.length) conditionRules[condName] = parsed;
+            }
+          }
 
-def get_next_arrival(df_timetable, route_code, df_route, board_row, earliest_min):
-    offset = get_stop_offset_minutes(df_route, board_row)
-    if df_timetable is None or df_timetable.empty:
-        return earliest_min
+          statusEl.textContent = `Loaded: ${file.replace("./", "")} (${stopsData.length} stop rows)`;
+          populateStops();
+          renderRoutes();
+          runNavi();
+          return;
+        } catch (err) {
+          // Try next candidate
+        }
+      }
+      statusEl.textContent = "Using built-in dataset (Excel file not found beside index.html).";
+    }
 
-    tt_df = df_timetable[df_timetable["route_code"] == route_code]
-    if tt_df.empty:
-        return earliest_min
+    function formatRouteName(code) {
+      let s = String(code || "").trim().toUpperCase();
+      if (!s) return s;
 
-    slots = []
-    for _, r in tt_df.iterrows():
-        dep_s = str(r.get("departure_time", "")).strip()
-        int_s = str(r.get("interval", "")).strip()
-        if not dep_s or dep_s == "-":
-            continue
-        try:
-            p = dep_s.split(":")
-            slots.append((int(p[0]) * 60 + int(p[1]), int_s))
-        except ValueError:
-            continue
+      if (s.endsWith("M") && s.length >= 2) {
+        let body = s.slice(0, -1).replace(/\d/, "2");
+        while (body.length >= 2 && ["E", "W", "N", "S"].includes(body.slice(-1))) {
+          body = body.slice(0, -1);
+        }
+        if (body.length >= 2 && body.slice(-1) === "A" && /\d/.test(body.slice(-2, -1))) {
+          return body;
+        }
+        while (body.length >= 2 && ["A", "E", "W", "N", "S"].includes(body.slice(-1))) {
+          body = body.slice(0, -1);
+        }
+        return body;
+      }
 
-    if not slots:
-        return earliest_min
+      const last = s.slice(-1);
+      if (/\d/.test(last) && s.length >= 2) {
+        if (/\d/.test(s.slice(-2, -1))) return s;
+        if (["A", "E", "W", "N", "S"].includes(s.slice(-2, -1))) return s.slice(0, -2);
+      }
+      if (["A", "E", "W", "N", "S"].includes(last) && s.length >= 2) {
+        return s.slice(0, -1);
+      }
+      return s;
+    }
 
-    slots.sort(key=lambda x: x[0])
-    deps = []
-    for i, (start_m, int_s) in enumerate(slots):
-        next_m = slots[i + 1][0] if i + 1 < len(slots) else 1439
-        if int_s in ["-", "nan", "", "None"]:
-            deps.append(start_m)
-        else:
-            try:
-                step = int(int_s)
-                if step > 0:
-                    cur = start_m
-                    while cur < next_m:
-                        deps.append(cur)
-                        cur += step
-                else:
-                    deps.append(start_m)
-            except ValueError:
-                deps.append(start_m)
+    function parseDepTimes(depStr) {
+      return String(depStr || "")
+        .split(",")
+        .map(s => s.trim())
+        .filter(Boolean)
+        .map(part => {
+          const m = /^(\d{1,2}):(\d{2})(?::\d{2})?$/.exec(part);
+          return m ? parseInt(m[1], 10) * 60 + parseInt(m[2], 10) : null;
+        })
+        .filter(v => v !== null);
+    }
 
-    for dep_m in sorted(set(deps)):
-        arr_m = dep_m + offset
-        if arr_m >= earliest_min:
-            return arr_m
-    return None
+    function expandTimetableSlot(starts, intervalStr, nextStartMin) {
+      if (!starts.length) return [];
+      const iv = String(intervalStr || "").trim();
+      if (!iv || ["-", "nan", "none"].includes(iv.toLowerCase())) {
+        return [...starts];
+      }
 
+      if (iv.includes("+")) {
+        const branches = iv.split("+").map(b => parseInt(b.trim(), 10)).filter(n => !Number.isNaN(n));
+        const out = [];
+        for (const sMin of starts) {
+          for (const step of branches) {
+            if (step > 0) {
+              for (let c = sMin; c < nextStartMin; c += step) out.push(c);
+            } else {
+              out.push(sMin);
+            }
+          }
+        }
+        return out;
+      }
 
-def get_boarding_fare(row: pd.Series) -> float:
-    val = row.get("boarding_fare")
-    if pd.notna(val) and str(val).strip() not in ["", "-", "nan", "None"]:
-        try:
-            return float(val)
-        except ValueError:
-            pass
-    return 0.0
+      if (iv.includes(",")) {
+        const steps = iv.split(",").map(x => parseInt(x.trim(), 10)).filter(n => !Number.isNaN(n) && n > 0);
+        if (!steps.length) return [...starts];
+        const out = [];
+        for (const sMin of starts) {
+          let curr = sMin;
+          let idx = 0;
+          out.push(curr);
+          while (true) {
+            const nxt = curr + steps[idx % steps.length];
+            if (nxt >= nextStartMin) break;
+            out.push(nxt);
+            curr = nxt;
+            idx += 1;
+          }
+        }
+        return out;
+      }
 
+      const step = parseInt(iv, 10);
+      if (Number.isNaN(step) || step <= 0) return [...starts];
+      const out = [];
+      for (const sMin of starts) {
+        for (let c = sMin; c < nextStartMin; c += step) out.push(c);
+      }
+      return out;
+    }
 
-def get_interchange_fee(df_z7, df_northern, r_from: str, r_to: str):
-    for df_i in (df_z7, df_northern):
-        if df_i is not None and not df_i.empty:
-            for _, r in df_i.iterrows():
-                if is_route_eligible_for_bbi(r_from, str(r.get("From_route", ""))) and is_route_eligible_for_bbi(
-                    r_to, str(r.get("To_route", ""))
-                ):
-                    fee = r.get("Fee")
-                    if pd.notna(fee):
-                        try:
-                            return float(fee)
-                        except ValueError:
-                            pass
-    return None
+    function getRouteDepartures(routeCode, rows = timetableData) {
+      const target = String(routeCode || "").trim().toUpperCase();
+      const matched = rows.filter(r =>
+        String(r.route_code || "").split(",").map(c => c.trim().toUpperCase()).includes(target)
+      );
+      const slots = matched
+        .map(r => ({ starts: parseDepTimes(r.departure_time), iv: r.interval }))
+        .filter(s => s.starts.length > 0)
+        .sort((a, b) => a.starts[0] - b.starts[0]);
 
+      const all = [];
+      for (let i = 0; i < slots.length; i++) {
+        const nextStart = i + 1 < slots.length ? slots[i + 1].starts[0] : 1439;
+        all.push(...expandTimetableSlot(slots[i].starts, slots[i].iv, nextStart));
+      }
+      return [...new Set(all)].sort((a, b) => a - b);
+    }
 
-def run_navi(data, origin, dest, dep_str, lang, show_deleted):
-    df_stops = data["stops"]
-    if df_stops is None or df_stops.empty or not origin or not dest or origin == dest:
-        return []
+    function getCondButtonText() {
+      const active = [...selectedConditions];
+      if (!active.length) {
+        return lang === "EN" ? "Condition ▾" : "特別狀況 ▾";
+      }
+      if (active.length <= 2) return `${active.join(", ")} ▾`;
+      return `${active.length} selected ▾`;
+    }
 
-    start_q = parse_hhmm_to_minutes(dep_str)
-    name_col = "stop_chinese_name" if lang == "ZH" else "stop_english_name"
-    df = df_stops.copy()
-    df["_label"] = df[name_col].fillna(df.get("stop_english_name", "")).astype(str).str.strip()
+    function renderConditionMenus() {
+      ["Routes", "Navi"].forEach(suffix => {
+        document.getElementById("condBtn" + suffix).textContent = getCondButtonText();
+        const menu = document.getElementById("condMenu" + suffix);
+        menu.innerHTML = "";
+        conditionOptions.forEach(opt => {
+          const label = document.createElement("label");
+          label.className = "chk-dd-option";
+          const cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.checked = selectedConditions.has(opt);
+          cb.onchange = () => onConditionCheckboxChange(opt, cb.checked);
+          const span = document.createElement("span");
+          span.textContent = opt;
+          label.appendChild(cb);
+          label.appendChild(span);
+          menu.appendChild(label);
+        });
+      });
+    }
 
-    groups = {}
-    for r_code, r_df in df.groupby("route_code", sort=False):
-        cond_val = r_df.iloc[0].get("route_condition", None) if "route_condition" in r_df.columns else None
-        if not show_deleted and is_route_deleted(cond_val):
-            continue
-        groups[str(r_code)] = r_df.sort_values("stop_order").reset_index(drop=True)
+    function onConditionCheckboxChange(opt, checked) {
+      if (checked) selectedConditions.add(opt);
+      else selectedConditions.delete(opt);
+      renderConditionMenus();
+      renderRoutes();
+      runNavi();
+    }
 
-    results = []
+    function toggleCondMenu(target, event) {
+      event.stopPropagation();
+      const suffix = target === "routes" ? "Routes" : "Navi";
+      const otherSuffix = target === "routes" ? "Navi" : "Routes";
+      document.getElementById("condMenu" + otherSuffix).classList.remove("open");
+      document.getElementById("condMenu" + suffix).classList.toggle("open");
+    }
 
-    # Direct
-    for r_code, r_df in groups.items():
-        o_rows = r_df[r_df["_label"] == origin]
-        d_rows = r_df[r_df["_label"] == dest]
-        for _, o_r in o_rows.iterrows():
-            for _, d_r in d_rows.iterrows():
-                if int(o_r["stop_order"]) < int(d_r["stop_order"]):
-                    b_arr = get_next_arrival(data["timetable"], r_code, r_df, o_r, start_q)
-                    if b_arr is None:
-                        continue
-                    ride = max(0.0, get_stop_offset_minutes(r_df, d_r) - get_stop_offset_minutes(r_df, o_r))
-                    d_arr = b_arr + ride
-                    fare = get_boarding_fare(o_r)
-                    results.append(
-                        {
-                            "type": "Direct",
-                            "dep_time": format_minutes_to_hhmm(b_arr),
-                            "arr_time": format_minutes_to_hhmm(d_arr),
-                            "total_mins": d_arr - start_q,
-                            "total_fare": fare,
-                            "legs": [
-                                {
-                                    "route_code": r_code,
-                                    "route_name": get_route_name(r_code),
-                                    "board": origin,
-                                    "off": dest,
-                                    "dep": format_minutes_to_hhmm(b_arr),
-                                    "arr": format_minutes_to_hhmm(d_arr),
-                                    "fare": fare,
-                                }
-                            ],
-                        }
-                    )
+    function isNormalOrNightRoute(routeCode, cond) {
+      const cLow = String(cond || "").trim().toLowerCase();
+      return ["", "-", "nan", "none", "normal", "night", "regular"].includes(cLow);
+    }
 
-    # 1-Transfer
-    origin_map = {}
-    for r_code, r_df in groups.items():
-        for _, o_r in r_df[r_df["_label"] == origin].iterrows():
-            for _, m_r in r_df[r_df["stop_order"] > o_r["stop_order"]].iterrows():
-                m_stop = m_r["_label"]
-                if m_stop and m_stop not in (origin, dest):
-                    origin_map.setdefault(m_stop, []).append((r_code, r_df, o_r, m_r))
+    function evaluateSingleCondition(routeCode, cond, condName) {
+      const cLow = String(cond || "").trim().toLowerCase();
+      const condTokens = cLow.split(/[,/+\n]/).map(t => t.trim()).filter(Boolean);
+      const hasSpecialTag = condTokens.some(
+        t => !["", "-", "nan", "none", "normal", "night", "regular", "deleted", "已取消"].includes(t)
+      );
+      const matchesThisCond = condTokens.some(t => t.includes(condName.toLowerCase()));
 
-    for r2_code, r2_df in groups.items():
-        for _, d_r in r2_df[r2_df["_label"] == dest].iterrows():
-            for _, m2_r in r2_df[r2_df["stop_order"] < d_r["stop_order"]].iterrows():
-                m_stop = m2_r["_label"]
-                if m_stop in origin_map:
-                    for r1_code, r1_df, o_r, m1_r in origin_map[m_stop]:
-                        if r1_code == r2_code:
-                            continue
-                        l1_dep = get_next_arrival(data["timetable"], r1_code, r1_df, o_r, start_q)
-                        if l1_dep is None:
-                            continue
-                        m1 = max(0.0, get_stop_offset_minutes(r1_df, m1_r) - get_stop_offset_minutes(r1_df, o_r))
-                        l1_arr = l1_dep + m1
+      const rules = conditionRules[condName] || [];
+      let otherAct = null;
+      let matchedAct = null;
+      const allChangedTargets = [];
 
-                        l2_dep = get_next_arrival(data["timetable"], r2_code, r2_df, m2_r, l1_arr + 3.0)
-                        if l2_dep is None:
-                            continue
-                        m2 = max(0.0, get_stop_offset_minutes(r2_df, d_r) - get_stop_offset_minutes(r2_df, m2_r))
-                        l2_arr = l2_dep + m2
+      for (const r of rules) {
+        const act = String(r.act || "").toLowerCase();
+        if (r.routes.trim().toLowerCase() === "other routes") {
+          otherAct = act;
+          continue;
+        }
+        (r.changedTo || []).forEach(t => allChangedTargets.push(t.toUpperCase()));
+        for (const tok of splitTokens(r.routes)) {
+          if (routeMatchesToken(routeCode, tok)) {
+            matchedAct = act;
+          }
+        }
+      }
 
-                        f1 = get_boarding_fare(o_r)
-                        f2 = get_boarding_fare(m2_r)
-                        inter = get_interchange_fee(data["z7"], data["northern"], r1_code, r2_code)
-                        leg2_fare = max(0.0, inter) if inter is not None else f2
-                        results.append(
-                            {
-                                "type": "1 Transfer",
-                                "dep_time": format_minutes_to_hhmm(l1_dep),
-                                "arr_time": format_minutes_to_hhmm(l2_arr),
-                                "total_mins": l2_arr - start_q,
-                                "total_fare": f1 + leg2_fare,
-                                "legs": [
-                                    {
-                                        "route_code": r1_code,
-                                        "route_name": get_route_name(r1_code),
-                                        "board": origin,
-                                        "off": m_stop,
-                                        "dep": format_minutes_to_hhmm(l1_dep),
-                                        "arr": format_minutes_to_hhmm(l1_arr),
-                                        "fare": f1,
-                                    },
-                                    {
-                                        "route_code": r2_code,
-                                        "route_name": get_route_name(r2_code),
-                                        "board": m_stop,
-                                        "off": dest,
-                                        "dep": format_minutes_to_hhmm(l2_dep),
-                                        "arr": format_minutes_to_hhmm(l2_arr),
-                                        "fare": leg2_fare,
-                                    },
-                                ],
-                            }
-                        )
+      if (matchedAct === "cancel" || matchedAct === "change") {
+        return false;
+      }
 
-    return results
+      if (allChangedTargets.some(tgt => routeMatchesToken(routeCode, tgt))) {
+        return matchesThisCond || (otherAct !== "cancel" && isNormalOrNightRoute(routeCode, cond));
+      }
 
+      if (otherAct === "cancel") {
+        return false;
+      }
 
-with st.sidebar:
-    lang = st.radio("Language / 語言", ["EN", "ZH"], horizontal=True)
-    uploaded_excel = st.file_uploader("Upload Excel (.xlsx)", type=["xlsx", "xls"])
-    default_excel = "Data Excel.xlsx"
-    excel_source = uploaded_excel if uploaded_excel is not None else (default_excel if os.path.exists(default_excel) else None)
+      return hasSpecialTag ? matchesThisCond : isNormalOrNightRoute(routeCode, cond);
+    }
+    
+    function matchesCondition(routeCode, cond) {
+      if (!selectedConditions.size) {
+        return isNormalOrNightRoute(routeCode, cond);
+      }
+      return [...selectedConditions].some(condName =>
+        evaluateSingleCondition(routeCode, cond, condName)
+      );
+    }
 
-st.title("🚌 Sunshine Islands Bus App" if lang == "EN" else "🚌 陽光群島巴士應用程式")
+    function stopName(row) {
+      return lang === "ZH" ? (row.stop_chinese_name || row.stop_english_name) : (row.stop_english_name || row.stop_chinese_name);
+    }
 
-if not excel_source:
-    st.warning("Please place `Data Excel.xlsx` in the app folder or upload it in the sidebar.")
-    st.stop()
+    function isDeleted(cond) {
+      const s = String(cond || "").toLowerCase();
+      return s.includes("deleted") || s.includes("已取消");
+    }
 
-data = load_workbook_data(excel_source)
-df_stops = data["stops"]
+    function isInterchangeStop(stopLabel, zone) {
+      const s = String(stopLabel || "").toLowerCase();
+      if (zone === "z7") return s.includes("z7") || s.includes("western harbour") || s.includes("西區海底隧道");
+      if (zone === "northern") return s.includes("northern") || s.includes("北環");
+      return false;
+    }
 
-tab_routes, tab_navi, tab_map = st.tabs(
-    ["Routes", "Navi", "Map"] if lang == "EN" else ["路線", "導航", "地圖"]
-)
+    function getInterchangeFee(rFrom, rTo, transferStop) {
+      for (const rule of interchangeRules) {
+        if (!isInterchangeStop(transferStop, rule.zone)) continue;
+        if (String(rFrom).toUpperCase().startsWith(rule.from.toUpperCase()) &&
+            String(rTo).toUpperCase().startsWith(rule.to.toUpperCase())) {
+          return rule.fee;
+        }
+      }
+      return null;
+    }
 
-with tab_routes:
-    col_s, col_d = st.columns([3, 1])
-    with col_s:
-        query = st.text_input("Search route or stop" if lang == "EN" else "搜尋路線或車站", "").strip().lower()
-    with col_d:
-        show_del_routes = st.checkbox("Show Deleted Routes" if lang == "EN" else "顯示已取消路線", value=False)
+    function parseHHMM(val) {
+      const m = /^(\d{1,2}):(\d{2})$/.exec((val || "").trim());
+      if (!m) return 8 * 60;
+      return parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
+    }
 
-    if df_stops is not None and not df_stops.empty:
-        name_col = "stop_chinese_name" if lang == "ZH" else "stop_english_name"
-        group_cols = ["route_code"] + (["route_condition"] if "route_condition" in df_stops.columns else [])
+    function fmtMin(mins) {
+      const total = ((Math.round(mins) % 1440) + 1440) % 1440;
+      return `${String(Math.floor(total / 60)).padStart(2, "0")}:${String(total % 60).padStart(2, "0")}`;
+    }
 
-        for key, r_df in df_stops.groupby(group_cols, sort=False, dropna=False):
-            r_code = key[0] if isinstance(key, tuple) else key
-            cond_v = key[1] if isinstance(key, tuple) else None
-            if not show_del_routes and is_route_deleted(cond_v):
-                continue
+    function toggleLang() {
+      lang = lang === "EN" ? "ZH" : "EN";
+      document.getElementById("langBtn").textContent = lang === "EN" ? "ZH" : "EN";
+      document.getElementById("appTitle").textContent = lang === "EN" ? "Sunshine Islands Bus App" : "陽光群島巴士應用程式";
+      document.getElementById("tabRoutesBtn").textContent = lang === "EN" ? "🚌 Routes" : "🚌 路線";
+      document.getElementById("tabNaviBtn").textContent = lang === "EN" ? "🧭 Navi" : "🧭 導航";
+      document.getElementById("tabMapBtn").textContent = lang === "EN" ? "🗺️ Map" : "🗺️ 地圖";
+      document.getElementById("lblDeleted1").textContent = lang === "EN" ? "Show Deleted Routes" : "顯示已取消路線";
+      document.getElementById("lblDeleted2").textContent = lang === "EN" ? "Show Deleted Routes" : "顯示已取消路線";
+      document.getElementById("lblOrigin").textContent = lang === "EN" ? "Origin Stop" : "起點站";
+      document.getElementById("lblDest").textContent = lang === "EN" ? "Destination Stop (type first syllable)" : "終點站（輸入開頭字節／拼音）";
+      renderConditionMenus();
+      populateStops();
+      renderRoutes();
+      runNavi();
+    }
 
-            r_sorted = r_df.sort_values("stop_order")
-            r_name = get_route_name(r_code)
-            first_s = (
-                r_sorted.iloc[0][name_col]
-                if pd.notna(r_sorted.iloc[0][name_col])
-                else r_sorted.iloc[0]["stop_english_name"]
-            )
-            last_s, cls_label = get_destination_and_classification(r_code, r_sorted, lang)
+    function showPage(name) {
+      ["routes", "navi", "map"].forEach(p => {
+        document.getElementById("page-" + p).classList.toggle("active", p === name);
+      });
+      document.getElementById("tabRoutesBtn").classList.toggle("active", name === "routes");
+      document.getElementById("tabNaviBtn").classList.toggle("active", name === "navi");
+      document.getElementById("tabMapBtn").classList.toggle("active", name === "map");
+    }
 
-            if query:
-                hit = (
-                    query in str(r_code).lower()
-                    or query in str(r_name).lower()
-                    or query in str(cls_label).lower()
-                    or query in str(first_s).lower()
-                    or query in str(last_s).lower()
-                    or r_sorted[name_col].astype(str).str.lower().str.contains(query, na=False).any()
-                )
-                if not hit:
-                    continue
+    function renderRoutes() {
+      const q = document.getElementById("routeSearch").value.trim().toLowerCase();
+      const showDel = document.getElementById("chkDeletedRoutes").checked;
 
-            with st.expander(f"**{r_name}** [{cls_label}] — {first_s} ➔ {last_s}"):
-                st.dataframe(r_sorted[["stop_order", "stop_chinese_name", "stop_english_name", "boarding_fare"]].dropna(how="all", axis=1), use_container_width=True)
+      const byRoute = {};
+      for (const row of stopsData) {
+        const key = `${row.route_code}||${row.condition || "Normal"}`;
+        byRoute[key] = byRoute[key] || [];
+        byRoute[key].push(row);
+      }
 
-with tab_navi:
-    if df_stops is not None and not df_stops.empty:
-        name_col = "stop_chinese_name" if lang == "ZH" else "stop_english_name"
-        stops_list = sorted(
-            list({s.strip() for s in df_stops[name_col].dropna().astype(str) if s.strip() and s.strip() != "-"})
-        )
-        c1, c2 = st.columns(2)
-        with c1:
-            origin = st.selectbox("Origin Stop" if lang == "EN" else "起點站", stops_list)
-        with c2:
-            dest = st.selectbox("Destination Stop" if lang == "EN" else "終點站", stops_list, index=min(1, len(stops_list) - 1))
+      const container = document.getElementById("routesList");
+      container.innerHTML = "";
 
-        c3, c4, c5 = st.columns([1, 1, 2])
-        with c3:
-            dep_str = st.text_input("Departure (HH:MM)" if lang == "EN" else "出發時間 (HH:MM)", time.strftime("%H:%M"))
-        with c4:
-            sort_mode = st.radio("Sort" if lang == "EN" else "排序", ["Fastest", "Cheapest"], horizontal=True)
-        with c5:
-            show_del_navi = st.checkbox("Show Deleted Routes" if lang == "EN" else "顯示已取消路線", value=show_del_routes, key="navi_del")
+      for (const [, rows] of Object.entries(byRoute)) {
+        rows.sort((a, b) => a.stop_order - b.stop_order);
+        const code = rows[0].route_code;
+        const cond = rows[0].condition || "Normal";
+        if (!showDel && isDeleted(cond)) continue;
+        if (!matchesCondition(code, cond)) continue;
 
-        if st.button("Find Routes" if lang == "EN" else "搜尋路線"):
-            res = run_navi(data, origin, dest, dep_str, lang, show_del_navi)
-            res = sorted(
-                res,
-                key=lambda x: (x["total_fare"], x["total_mins"]) if sort_mode == "Cheapest" else (x["total_mins"], x["total_fare"]),
-            )
-            if not res:
-                st.info("No travelling ways found between these two stops for this time.")
-            else:
-                for i, item in enumerate(res[:15], 1):
-                    st.markdown(
-                        f"**#{i} {item['type']} ({item['dep_time']} ➔ {item['arr_time']})** — "
-                        f"Total: **{int(round(item['total_mins']))}m** | Fare: **${item['total_fare']:.1f}**"
-                    )
-                    for leg in item["legs"]:
-                        st.write(
-                            f"• {leg['route_name']} ({leg['route_code']}) [{leg['dep']}–{leg['arr']}]: "
-                            f"{leg['board']} ➔ {leg['off']} (${leg['fare']:.1f})"
-                        )
-                    st.divider()
+        const dispCode = formatRouteName(code);
+        const first = stopName(rows[0]);
+        const last = stopName(rows[rows.length - 1]);
+        const textBlob = `${code} ${dispCode} ${cond} ${first} ${last} ${rows.map(stopName).join(" ")}`.toLowerCase();
+        if (q && !textBlob.includes(q)) continue;
 
-with tab_map:
-    map_file = "map.jpg"[cite: 3]
-    if os.path.exists(map_file):
-        width = st.slider("Map Width (px)", min_value=300, max_value=1400, value=750, step=50)
-        st.image(Image.open(map_file), width=width)
-    else:
-        st.warning("`map.jpg` not found in the app directory.")
+        const card = document.createElement("div");
+        card.className = "card";
+        card.innerHTML = `<strong>${dispCode}</strong><span class="badge">${cond || "Normal"}</span><div style="margin-top:4px;font-size:13px;">${first} ➔ ${last}</div>` +
+          rows.map(r => `<div class="stop-line"><span>${r.stop_order}. ${stopName(r)}</span><span>$${Number(r.boarding_fare).toFixed(1)}</span></div>`).join("");
+        container.appendChild(card);
+      }
+    }
+
+    function getAllStopNames() {
+      return [...new Set(stopsData.map(stopName).filter(Boolean))].sort();
+    }
+
+    function populateStops() {
+      const names = getAllStopNames();
+      const sel = document.getElementById("naviOrigin");
+      sel.innerHTML = names.map(n => `<option value="${n}">${n}</option>`).join("");
+      renderDestDropdown(document.getElementById("naviDestInput").value);
+    }
+
+    function renderDestDropdown(typedVal) {
+      const prefix = (typedVal || "").trim().toLowerCase();
+      const all = getAllStopNames();
+      const matches = prefix ? all.filter(n => n.toLowerCase().startsWith(prefix)) : all;
+      const dd = document.getElementById("destDropdown");
+      dd.innerHTML = "";
+      for (const name of matches) {
+        const div = document.createElement("div");
+        div.className = "dropdown-item";
+        div.textContent = name;
+        div.onclick = () => {
+          document.getElementById("naviDestInput").value = name;
+          dd.style.display = "none";
+        };
+        dd.appendChild(div);
+      }
+      dd.style.display = matches.length ? "block" : "none";
+    }
+
+    function onDestInput() { renderDestDropdown(document.getElementById("naviDestInput").value); }
+    function onDestFocus() { renderDestDropdown(document.getElementById("naviDestInput").value); }
+
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest("#naviDestInput") && !e.target.closest("#destDropdown")) {
+        document.getElementById("destDropdown").style.display = "none";
+      }
+      if (!e.target.closest(".chk-dd")) {
+        document.querySelectorAll(".chk-dd-menu").forEach(m => m.classList.remove("open"));
+      }
+    });
+
+    function getNextArrival(code, offset, earliestMin) {
+      const deps = getRouteDepartures(code);
+      if (!deps.length) return earliestMin;
+      for (const d of deps) {
+        const arr = d + (offset || 0);
+        if (arr >= earliestMin) return arr;
+      }
+      return null;
+    }
+
+    function runNavi() {
+      const origin = document.getElementById("naviOrigin").value.trim();
+      const dest = document.getElementById("naviDestInput").value.trim();
+      const startMin = parseHHMM(document.getElementById("naviDep").value);
+      const showDel = document.getElementById("chkDeletedNavi").checked;
+      const sortMode = document.getElementById("naviSort").value;
+
+      const byRoute = {};
+      for (const r of stopsData) {
+        if (!showDel && isDeleted(r.condition)) continue;
+        if (!matchesCondition(r.route_code, r.condition)) continue;
+        byRoute[r.route_code] = byRoute[r.route_code] || [];
+        byRoute[r.route_code].push(r);
+      }
+
+      const results = [];
+
+      for (const [code, rows] of Object.entries(byRoute)) {
+        rows.sort((a, b) => a.stop_order - b.stop_order);
+        const o = rows.find(x => stopName(x) === origin);
+        const d = rows.find(x => stopName(x) === dest);
+        if (o && d && o.stop_order < d.stop_order) {
+          const boardArr = getNextArrival(code, o.offset || 0, startMin);
+          if (boardArr === null) continue;
+          const ride = Math.max(0, (d.offset || 0) - (o.offset || 0));
+          const fare = Number(o.boarding_fare || 0);
+          results.push({
+            type: "Direct",
+            dep: boardArr,
+            arr: boardArr + ride,
+            totalMins: (boardArr + ride) - startMin,
+            totalFare: fare,
+            summary: `${formatRouteName(code)}: ${origin} ➔ ${dest} ($${fare.toFixed(1)})`
+          });
+        }
+      }
+
+      for (const [r1, rows1] of Object.entries(byRoute)) {
+        rows1.sort((a, b) => a.stop_order - b.stop_order);
+        const o = rows1.find(x => stopName(x) === origin);
+        if (!o) continue;
+        for (const mid1 of rows1.filter(x => x.stop_order > o.stop_order)) {
+          const midName = stopName(mid1);
+          if (midName === dest) continue;
+          const leg1Board = getNextArrival(r1, o.offset || 0, startMin);
+          if (leg1Board === null) continue;
+          const m1 = Math.max(0, (mid1.offset || 0) - (o.offset || 0));
+          const arr1 = leg1Board + m1;
+
+          for (const [r2, rows2] of Object.entries(byRoute)) {
+            if (r1 === r2) continue;
+            rows2.sort((a, b) => a.stop_order - b.stop_order);
+            const mid2 = rows2.find(x => stopName(x) === midName);
+            const d = rows2.find(x => stopName(x) === dest);
+            if (mid2 && d && mid2.stop_order < d.stop_order) {
+              const leg2Board = getNextArrival(r2, mid2.offset || 0, arr1 + 3);
+              if (leg2Board === null) continue;
+              const m2 = Math.max(0, (d.offset || 0) - (mid2.offset || 0));
+              const arr2 = leg2Board + m2;
+              const f1 = Number(o.boarding_fare || 0);
+              const f2 = Number(mid2.boarding_fare || 0);
+              const disc = getInterchangeFee(r1, r2, midName);
+              const leg2Fare = disc !== null ? Math.max(0, disc) : f2;
+              results.push({
+                type: "1 Transfer",
+                dep: leg1Board,
+                arr: arr2,
+                totalMins: arr2 - startMin,
+                totalFare: f1 + leg2Fare,
+                summary: `${formatRouteName(r1)} (${origin} ➔ ${midName}, $${f1.toFixed(1)}) + ${formatRouteName(r2)} (${midName} ➔ ${dest}, $${leg2Fare.toFixed(1)})`
+              });
+            }
+          }
+        }
+      }
+
+      results.sort((a, b) => sortMode === "fare" ? (a.totalFare - b.totalFare || a.totalMins - b.totalMins) : (a.totalMins - b.totalMins || a.totalFare - b.totalFare));
+
+      const out = document.getElementById("naviResults");
+      out.innerHTML = results.length
+        ? results.map((item, idx) => `<div class="card"><strong>#${idx + 1} ${item.type} (${fmtMin(item.dep)} ➔ ${fmtMin(item.arr)})</strong> — ${item.totalMins}m | $${item.totalFare.toFixed(1)}<div style="font-size:12px;margin-top:4px;">${item.summary}</div></div>`).join("")
+        : `<div class="card">No travelling ways found between these two stops for this time.</div>`;
+    }
+
+    function updateMapZoom() {
+      const pct = document.getElementById("mapZoom").value;
+      document.getElementById("mapImg").style.width = pct + "%";
+    }
+
+    setInterval(() => {
+      document.getElementById("clock").textContent = new Date().toTimeString().slice(0, 8);
+    }, 1000);
+    document.getElementById("clock").textContent = new Date().toTimeString().slice(0, 8);
+
+    renderConditionMenus();
+    populateStops();
+    renderRoutes();
+    autoLoadExcelOnOpen();
+  </script>
+</body>
+</html>
