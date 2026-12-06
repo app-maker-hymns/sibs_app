@@ -14,26 +14,35 @@
       --border: #dddddd;
     }
     * { box-sizing: border-box; font-family: Helvetica, Arial, sans-serif; }
-    body { margin: 0; background: #222222; display: flex; justify-content: center; padding: 16px; }
-    .app { width: 100%; max-width: 460px; background: var(--bg); border-radius: 8px; overflow: hidden; box-shadow: 0 8px 24px rgba(0,0,0,0.35); }
-    header { background: var(--red); color: #fff; padding: 12px 14px; display: flex; justify-content: space-between; align-items: center; font-weight: bold; }
-    .nav-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding: 10px; }
+    body { margin: 0; background: #222222; padding: 0; }
+    .app {
+      width: 100%;
+      max-width: 1400px;
+      margin: 0 auto;
+      min-height: 100vh;
+      background: var(--bg);
+      overflow: hidden;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.35);
+    }
+    header { background: var(--red); color: #fff; padding: 12px 16px; display: flex; justify-content: space-between; align-items: center; font-weight: bold; }
+    .nav-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; padding: 10px 14px; }
     .nav-btn { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 8px; font-weight: bold; cursor: pointer; color: var(--text); }
     .nav-btn.active { border-color: var(--red); color: var(--red); }
-    .page { display: none; padding: 0 10px 14px; }
+    .page { display: none; padding: 0 14px 16px; }
     .page.active { display: block; }
-    .card { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 10px; margin-bottom: 8px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 6px; padding: 12px; margin-bottom: 10px; }
     .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; position: relative; }
     input, select, button { padding: 7px 9px; border: 1px solid #bbb; border-radius: 5px; font-size: 13px; }
     input[type="text"] { flex: 1; }
     .primary-btn { background: var(--red); color: #fff; border: none; font-weight: bold; cursor: pointer; }
     .badge { display: inline-block; font-size: 11px; padding: 2px 6px; border-radius: 4px; background: #eef2f5; color: #333; margin-left: 6px; }
     .status-note { font-size: 11px; color: #555; margin-bottom: 6px; }
-    .dropdown-list { border: 1px solid var(--red); background: #fff; border-radius: 5px; max-height: 150px; overflow-y: auto; margin-top: -4px; margin-bottom: 8px; }
+    .dropdown-list { border: 1px solid var(--red); background: #fff; border-radius: 5px; max-height: 170px; overflow-y: auto; margin-top: -4px; margin-bottom: 8px; }
     .dropdown-item { padding: 6px 10px; cursor: pointer; font-size: 13px; }
     .dropdown-item:hover { background: #ffeaea; }
     .stop-line { font-size: 13px; padding: 4px 0; border-bottom: 1px solid #f0f0f0; display: flex; justify-content: space-between; }
-    .map-img { max-width: 100%; height: auto; border-radius: 4px; }
+    .map-box { overflow: auto; max-height: 82vh; background: #ffffff; padding: 8px; border: 1px solid var(--border); border-radius: 6px; }
+    .map-img { width: 100%; height: auto; display: block; border-radius: 4px; }
 
     /* Checkbox Dropdown Menu */
     .chk-dd { position: relative; display: inline-block; }
@@ -93,8 +102,11 @@
     <!-- NAVI PAGE -->
     <div id="page-navi" class="page">
       <div class="card">
-        <div class="row"><label id="lblOrigin">Origin Stop</label></div>
-        <div class="row"><select id="naviOrigin" style="width:100%;"></select></div>
+        <div class="row"><label id="lblOrigin">Origin Stop (type first syllable)</label></div>
+        <div class="row">
+          <input type="text" id="naviOriginInput" placeholder="Type syllable e.g. Cen / Tri / 中..." oninput="onOriginInput()" onfocus="onOriginFocus()" />
+        </div>
+        <div id="originDropdown" class="dropdown-list" style="display:none;"></div>
 
         <div class="row"><label id="lblDest">Destination Stop (type first syllable)</label></div>
         <div class="row">
@@ -127,9 +139,13 @@
     <div id="page-map" class="page">
       <div class="card">
         <div class="row">
-          <label>Zoom: <input type="range" id="mapZoom" min="30" max="150" value="100" oninput="updateMapZoom()" /></label>
+          <label>Zoom: <input type="range" id="mapZoom" min="30" max="200" value="100" oninput="updateMapZoom()" /></label>
+          <span id="mapZoomPct">100%</span>
+          <button type="button" onclick="toggleMapFullscreen()">⛶ Full Screen</button>
         </div>
-        <img id="mapImg" class="map-img" src="map.jpg" onerror="this.src='map.png'" alt="Sunshine Islands Map" />
+        <div class="map-box" id="mapContainer">
+          <img id="mapImg" class="map-img" src="map.png" onerror="this.src='map.jpg'" alt="Sunshine Islands Map" />
+        </div>
       </div>
     </div>
   </div>
@@ -502,7 +518,7 @@
 
       return hasSpecialTag ? matchesThisCond : isNormalOrNightRoute(routeCode, cond);
     }
-    
+
     function matchesCondition(routeCode, cond) {
       if (!selectedConditions.size) {
         return isNormalOrNightRoute(routeCode, cond);
@@ -559,7 +575,7 @@
       document.getElementById("tabMapBtn").textContent = lang === "EN" ? "🗺️ Map" : "🗺️ 地圖";
       document.getElementById("lblDeleted1").textContent = lang === "EN" ? "Show Deleted Routes" : "顯示已取消路線";
       document.getElementById("lblDeleted2").textContent = lang === "EN" ? "Show Deleted Routes" : "顯示已取消路線";
-      document.getElementById("lblOrigin").textContent = lang === "EN" ? "Origin Stop" : "起點站";
+      document.getElementById("lblOrigin").textContent = lang === "EN" ? "Origin Stop (type first syllable)" : "起點站（輸入開頭字節／拼音）";
       document.getElementById("lblDest").textContent = lang === "EN" ? "Destination Stop (type first syllable)" : "終點站（輸入開頭字節／拼音）";
       renderConditionMenus();
       populateStops();
@@ -612,39 +628,52 @@
     }
 
     function getAllStopNames() {
-      return [...new Set(stopsData.map(stopName).filter(Boolean))].sort();
+      return [...new Set(stopsData.map(stopName).filter(Boolean))];
     }
 
     function populateStops() {
-      const names = getAllStopNames();
-      const sel = document.getElementById("naviOrigin");
-      sel.innerHTML = names.map(n => `<option value="${n}">${n}</option>`).join("");
+      renderOriginDropdown(document.getElementById("naviOriginInput").value);
       renderDestDropdown(document.getElementById("naviDestInput").value);
     }
 
-    function renderDestDropdown(typedVal) {
+    function renderStopDropdown(typedVal, inputId, dropdownId) {
       const prefix = (typedVal || "").trim().toLowerCase();
       const all = getAllStopNames();
       const matches = prefix ? all.filter(n => n.toLowerCase().startsWith(prefix)) : all;
-      const dd = document.getElementById("destDropdown");
+      const dd = document.getElementById(dropdownId);
       dd.innerHTML = "";
       for (const name of matches) {
         const div = document.createElement("div");
         div.className = "dropdown-item";
         div.textContent = name;
         div.onclick = () => {
-          document.getElementById("naviDestInput").value = name;
+          document.getElementById(inputId).value = name;
           dd.style.display = "none";
+          runNavi();
         };
         dd.appendChild(div);
       }
       dd.style.display = matches.length ? "block" : "none";
     }
 
+    function renderOriginDropdown(typedVal) {
+      renderStopDropdown(typedVal, "naviOriginInput", "originDropdown");
+    }
+
+    function onOriginInput() { renderOriginDropdown(document.getElementById("naviOriginInput").value); }
+    function onOriginFocus() { renderOriginDropdown(document.getElementById("naviOriginInput").value); }
+
+    function renderDestDropdown(typedVal) {
+      renderStopDropdown(typedVal, "naviDestInput", "destDropdown");
+    }
+
     function onDestInput() { renderDestDropdown(document.getElementById("naviDestInput").value); }
     function onDestFocus() { renderDestDropdown(document.getElementById("naviDestInput").value); }
 
     document.addEventListener("click", (e) => {
+      if (!e.target.closest("#naviOriginInput") && !e.target.closest("#originDropdown")) {
+        document.getElementById("originDropdown").style.display = "none";
+      }
       if (!e.target.closest("#naviDestInput") && !e.target.closest("#destDropdown")) {
         document.getElementById("destDropdown").style.display = "none";
       }
@@ -664,7 +693,7 @@
     }
 
     function runNavi() {
-      const origin = document.getElementById("naviOrigin").value.trim();
+      const origin = document.getElementById("naviOriginInput").value.trim();
       const dest = document.getElementById("naviDestInput").value.trim();
       const startMin = parseHHMM(document.getElementById("naviDep").value);
       const showDel = document.getElementById("chkDeletedNavi").checked;
@@ -749,7 +778,17 @@
 
     function updateMapZoom() {
       const pct = document.getElementById("mapZoom").value;
+      document.getElementById("mapZoomPct").textContent = pct + "%";
       document.getElementById("mapImg").style.width = pct + "%";
+    }
+
+    function toggleMapFullscreen() {
+      const el = document.getElementById("mapContainer");
+      if (!document.fullscreenElement) {
+        el.requestFullscreen?.().catch(() => {});
+      } else {
+        document.exitFullscreen?.().catch(() => {});
+      }
     }
 
     setInterval(() => {
